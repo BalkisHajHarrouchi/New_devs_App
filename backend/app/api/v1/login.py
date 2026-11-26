@@ -145,6 +145,13 @@ async def login(request: LoginRequest):
             
             # Resolve tenant ID
             tenant_id = await TenantResolver.resolve_tenant_id(user_id=user.id, user_email=user.email)
+
+            if not tenant_id:
+                logger.warning("[LOGIN] No tenant mapping for user %s", user.id)
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Tenant context could not be resolved",
+                )
             
             # Create JWT token
             user_data = {
