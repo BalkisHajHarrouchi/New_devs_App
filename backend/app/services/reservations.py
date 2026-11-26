@@ -1,8 +1,7 @@
-
 import logging
 from datetime import datetime, timezone
-from decimal import Decimal
-from typing import Dict, Any, Optional
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import text
@@ -12,6 +11,150 @@ from app.core.database_pool import db_pool
 
 logger = logging.getLogger(__name__)
 
+MONEY_QUANTUM = Decimal("0.01")
+# Financial reports round an aggregated amount to cents using half-up rounding.
+MONEY_ROUNDING = ROUND_HALF_UP
+
+
+def validate_reporting_period(month: Optional[int], year: Optional[int]) -> None:
+    """Require a complete, valid calendar month when a period is supplied."""
+    if (month is None) != (year is None):
+        raise ValueError("Month and year must be provided together")
+    if month is not None and not 1 <= month <= 12:
+        raise ValueError("Month must be between 1 and 12")
+    if year is not None and not 1 <= year <= 9999:
+        raise ValueError("Year must be between 1 and 9999")
+
+
+def round_revenue(total: Decimal) -> Decimal:
+    """Round only the final aggregate to cents using the documented half-up policy."""
+    return total.quantize(MONEY_QUANTUM, rounding=MONEY_ROUNDING)
+
+
+def monthly_utc_boundaries(
+    year: int,
+    month: int,
+    timezone_name: str,
+) -> Tuple[datetime, datetime]:
+    """Return inclusive/exclusive UTC boundaries for a property's local month."""
+    validate_reporting_period(month, year)
+    try:
+        property_timezone = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        logger.error("Invalid property timezone: %s", timezone_name)
+        raise
+
+    start_local = datetime(year, month, 1, tzinfo=property_timezone)
+    if month == 12:
+        end_local = datetime(year + 1, 1, 1, tzinfo=property_timezone)
+    else:
+        end_local = datetime(year, month + 1, 1, tzinfo=property_timezone)
+
+    return (
+        start_local.astimezone(timezone.utc),
+        end_local.astimezone(timezone.utc),
+    )
+
+
+async def _calculate_revenue_summary(
+    session: AsyncSession,
+    property_id: str,
+    tenant_id: str,
+    month: Optional[int],
+    year: Optional[int],
+) -> Dict[str, Any]:
+    """Aggregate an all-time or local-calendar-month revenue summary."""
+    params: Dict[str, Any] = {
+        "property_id": property_id,
+        "tenant_id": tenant_id,
+    }
+    period_filter = ""
+
+    if month is not None:
+        timezone_result = await session.execute(
+            text("""
+                SELECT timezone
+                FROM properties
+                WHERE id = :property_id
+                  AND tenant_id = :tenant_id
+            """),
+            params,
+        )
+        timezone_name = timezone_result.scalar_one_or_none()
+        if timezone_name is None:
+            raise LookupError("Property not found for the specified tenant")
+
+        start_date, end_date = monthly_utc_boundaries(year, month, timezone_name)
+        params.update(start_date=start_date, end_date=end_date)
+        period_filter = """
+          AND check_in_date >= :start_date
+          AND check_in_date < :end_date
+        """
+
+    result = await session.execute(
+        text(f"""
+            SELECT
+                COALESCE(SUM(total_amount), 0) AS total_revenue,
+                COUNT(*) AS reservation_count
+            FROM reservations
+            WHERE property_id = :property_id
+              AND tenant_id = :tenant_id
+              {period_filter}
+        """),
+        params,
+    )
+    row = result.one()
+    total_revenue = round_revenue(Decimal(str(row.total_revenue)))
+
+    return {
+        "property_id": property_id,
+        "tenant_id": tenant_id,
+        "total": str(total_revenue),
+        "currency": "USD",
+        "count": row.reservation_count,
+    }
+
+
+async def calculate_total_revenue(
+    property_id: str,
+    tenant_id: str,
+    month: Optional[int] = None,
+    year: Optional[int] = None,
+    db_session: Optional[AsyncSession] = None,
+) -> Dict[str, Any]:
+    """
+    Aggregate reservation revenue and count for all time or a local calendar month.
+
+    Values remain PostgreSQL NUMERIC/Decimal until the final aggregate has been
+    rounded to cents with ROUND_HALF_UP. Database failures are propagated.
+    """
+    if not property_id:
+        raise ValueError("Property ID is required")
+    if not tenant_id:
+        raise ValueError("Tenant ID is required")
+    validate_reporting_period(month, year)
+
+    try:
+        if db_session is not None:
+            return await _calculate_revenue_summary(
+                db_session, property_id, tenant_id, month, year
+            )
+
+        if db_pool.session_factory is None:
+            await db_pool.initialize()
+
+        async with db_pool.get_session() as session:
+            return await _calculate_revenue_summary(
+                session, property_id, tenant_id, month, year
+            )
+    except Exception:
+        logger.exception(
+            "Revenue calculation failed for property %s, tenant %s",
+            property_id,
+            tenant_id,
+        )
+        raise
+
 
 async def calculate_monthly_revenue(
     property_id: str,
@@ -19,191 +162,15 @@ async def calculate_monthly_revenue(
     year: int,
     db_session: Optional[AsyncSession] = None,
     tenant_id: Optional[str] = None,
-) -> Decimal:
-    """
-    Calculate monthly revenue using the property's local timezone.
-
-    Reservations are included according to their local
-    check-in date, and results are isolated by tenant.
-
-    Monetary amounts are summed before rounding.
-    """
-
-    if not property_id:
-        raise ValueError("Property ID is required")
-
-    if not tenant_id:
-        raise ValueError("Tenant ID is required")
-
-    if not 1 <= month <= 12:
-        raise ValueError("Month must be between 1 and 12")
-
-    # Query the property's timezone with tenant isolation.
-    timezone_query = text("""
-        SELECT timezone
-        FROM properties
-        WHERE id = :property_id
-          AND tenant_id = :tenant_id
-    """)
-
-    # Aggregate original NUMERIC values before rounding.
-    revenue_query = text("""
-        SELECT COALESCE(SUM(total_amount), 0)
-        FROM reservations
-        WHERE property_id = :property_id
-          AND tenant_id = :tenant_id
-          AND check_in_date >= :start_date
-          AND check_in_date < :end_date
-    """)
-
-    async def execute_query(session: AsyncSession) -> Decimal:
-
-        # Step 1: Retrieve the property's timezone.
-        timezone_result = await session.execute(
-            timezone_query,
-            {
-                "property_id": property_id,
-                "tenant_id": tenant_id,
-            },
-        )
-
-        timezone_name = timezone_result.scalar_one_or_none()
-
-        if timezone_name is None:
-            raise LookupError(
-                "Property not found for the specified tenant"
-            )
-
-        # Step 2: Resolve the property's local timezone.
-        try:
-            property_timezone = ZoneInfo(timezone_name)
-        except ZoneInfoNotFoundError:
-            logger.error(
-                "Invalid timezone configured for property %s",
-                property_id,
-            )
-            raise
-
-        # Step 3: Build local calendar-month boundaries.
-        start_local = datetime(
-            year, month, 1,
-            tzinfo=property_timezone,
-        )
-
-        if month == 12:
-            end_local = datetime(
-                year + 1, 1, 1,
-                tzinfo=property_timezone,
-            )
-        else:
-            end_local = datetime(
-                year, month + 1, 1,
-                tzinfo=property_timezone,
-            )
-
-        # Step 4: Convert boundaries to UTC.
-        start_utc = start_local.astimezone(timezone.utc)
-        end_utc = end_local.astimezone(timezone.utc)
-
-        # Step 5: Query reservations for that UTC interval.
-        result = await session.execute(
-            revenue_query,
-            {
-                "property_id": property_id,
-                "tenant_id": tenant_id,
-                "start_date": start_utc,
-                "end_date": end_utc,
-            },
-        )
-
-        total = result.scalar_one()
-
-        # Step 6: Round once, after summing all amounts.
-        return Decimal(str(total)).quantize(
-            Decimal("0.01")
-        )
-
-    try:
-        # Reuse an existing session if provided.
-        if db_session is not None:
-            return await execute_query(db_session)
-
-        # Otherwise use the shared database pool.
-        if db_pool.session_factory is None:
-            await db_pool.initialize()
-
-        async with db_pool.get_session() as session:
-            return await execute_query(session)
-
-    except Exception:
-        logger.exception(
-            "Monthly revenue calculation failed for "
-            "property %s, tenant %s, month %s, year %s",
-            property_id,
-            tenant_id,
-            month,
-            year,
-        )
-        raise
-
-
-async def calculate_total_revenue(
-    property_id: str,
-    tenant_id: str,
 ) -> Dict[str, Any]:
-    """
-    Aggregate total reservation revenue for a property
-    within the specified tenant.
-
-    Database errors are propagated instead of returning
-    misleading mock financial data.
-    """
-
-    if not property_id:
-        raise ValueError("Property ID is required")
-
-    if not tenant_id:
+    """Calculate the tenant property summary for the property's local month."""
+    if tenant_id is None:
         raise ValueError("Tenant ID is required")
 
-    query = text("""
-        SELECT
-            COALESCE(SUM(total_amount), 0) AS total_revenue,
-            COUNT(*) AS reservation_count
-        FROM reservations
-        WHERE property_id = :property_id
-          AND tenant_id = :tenant_id
-    """)
-
-    try:
-        if db_pool.session_factory is None:
-            await db_pool.initialize()
-
-        async with db_pool.get_session() as session:
-            result = await session.execute(
-                query,
-                {
-                    "property_id": property_id,
-                    "tenant_id": tenant_id,
-                },
-            )
-
-            row = result.one()
-
-            total_revenue = Decimal(
-                str(row.total_revenue)
-            ).quantize(Decimal("0.01"))
-
-            return {
-                "property_id": property_id,
-                "tenant_id": tenant_id,
-                "total": str(total_revenue),
-                "currency": "USD",
-                "count": row.reservation_count,
-            }
-
-    except Exception:
-        logger.exception(
-            "Total revenue calculation failed for property %s",
-            property_id,
-        )
-        raise
+    return await calculate_total_revenue(
+        property_id,
+        tenant_id,
+        month=month,
+        year=year,
+        db_session=db_session,
+    )

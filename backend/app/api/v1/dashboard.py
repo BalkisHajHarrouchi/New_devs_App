@@ -1,5 +1,5 @@
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
 from typing import Dict, Any
 
@@ -74,6 +74,8 @@ async def get_dashboard_properties(
 @router.get("/dashboard/summary")
 async def get_dashboard_summary(
     property_id: str,
+    month: int | None = Query(default=None, ge=1, le=12),
+    year: int | None = Query(default=None, ge=1, le=9999),
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
 
@@ -86,17 +88,25 @@ async def get_dashboard_summary(
             detail="Tenant context is required",
         )
 
+    if (month is None) != (year is None):
+        raise HTTPException(
+            status_code=422,
+            detail="Month and year must be provided together",
+        )
+
     # Validate ownership before reading or populating the revenue cache.
     await _require_tenant_property(property_id, tenant_id)
 
     revenue_data = await get_revenue_summary(
         property_id,
         tenant_id,
+        month=month,
+        year=year,
     )
 
     return {
         "property_id": revenue_data["property_id"],
-        "total_revenue": float(revenue_data["total"]),
+        "total_revenue": revenue_data["total"],
         "currency": revenue_data["currency"],
         "reservations_count": revenue_data["count"],
     }
