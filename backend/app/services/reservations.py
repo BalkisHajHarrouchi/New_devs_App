@@ -22,8 +22,9 @@ def validate_reporting_period(month: Optional[int], year: Optional[int]) -> None
         raise ValueError("Month and year must be provided together")
     if month is not None and not 1 <= month <= 12:
         raise ValueError("Month must be between 1 and 12")
-    if year is not None and not 1 <= year <= 9999:
-        raise ValueError("Year must be between 1 and 9999")
+    # December needs a local boundary on 1 January of the following year.
+    if year is not None and not 1 <= year <= 9998:
+        raise ValueError("Year must be between 1 and 9998")
 
 
 def round_revenue(total: Decimal) -> Decimal:

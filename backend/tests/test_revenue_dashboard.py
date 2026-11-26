@@ -219,6 +219,7 @@ class RevenueDashboardRegressionTests(unittest.TestCase):
             "month=0&year=2024",
             "month=13&year=2024",
             "month=3&year=0",
+            "month=12&year=9999",
         ):
             with self.subTest(query=query), self.assertRaises(HTTPError) as error:
                 self._request(
@@ -293,6 +294,13 @@ class MonthlyReportingPrecisionTests(unittest.TestCase):
             december_start,
             datetime(2024, 11, 30, 23, tzinfo=timezone.utc),
         )
+
+    def test_maximum_supported_december_has_a_safe_next_month_boundary(self):
+        _, end = reservations.monthly_utc_boundaries(9998, 12, "Europe/Paris")
+        self.assertLessEqual(end.year, 9999)
+
+        with self.assertRaisesRegex(ValueError, "between 1 and 9998"):
+            reservations.monthly_utc_boundaries(9999, 12, "Europe/Paris")
 
 
 class TenantResolutionRegressionTests(unittest.IsolatedAsyncioTestCase):

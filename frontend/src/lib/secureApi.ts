@@ -43,6 +43,23 @@ export class TenantIsolationError extends Error {
   }
 }
 
+export interface DashboardProperty {
+  id: string;
+  name: string;
+}
+
+export interface DashboardSummary {
+  property_id: string;
+  total_revenue: string;
+  currency: string;
+  reservations_count: number;
+}
+
+export interface DashboardReportingPeriod {
+  month?: number;
+  year?: number;
+}
+
 export class SecureAPIClient {
   private static instance: SecureAPIClient;
   private backendUrl: string;
@@ -752,6 +769,10 @@ export class SecureAPIClient {
           this.pendingRequests.delete(requestKey);
         }
 
+        if (options.signal?.aborted) {
+          throw error;
+        }
+
         // Don't retry on specific errors
         if (error instanceof TenantIsolationError) {
           throw error;
@@ -1449,23 +1470,25 @@ export class SecureAPIClient {
   }
 
   // ============= DASHBOARD API =============
-  /**
-   * Get dashboard summary with optional simulation header
-   */
-  async getDashboardSummary(propertyId: string, options?: { simulatedTenant?: string, timestamp?: number }) {
+  async getDashboardProperties(): Promise<{ items: DashboardProperty[] }> {
+    return this.request<{ items: DashboardProperty[] }>('/api/v1/dashboard/properties');
+  }
+
+  async getDashboardSummary(
+    propertyId: string,
+    period: DashboardReportingPeriod = {},
+    signal?: AbortSignal,
+  ): Promise<DashboardSummary> {
     const queryParams = new URLSearchParams({ property_id: propertyId });
-    if (options?.timestamp) {
-      queryParams.append('_t', options.timestamp.toString());
+    if (period.month !== undefined && period.year !== undefined) {
+      queryParams.set('month', period.month.toString());
+      queryParams.set('year', period.year.toString());
     }
 
-    const requestOptions: RequestInit = {};
-    if (options?.simulatedTenant) {
-      requestOptions.headers = {
-        'X-Simulated-Tenant': options.simulatedTenant
-      };
-    }
-
-    return this.request<any>(`/api/v1/dashboard/summary?${queryParams}`, requestOptions);
+    return this.request<DashboardSummary>(
+      `/api/v1/dashboard/summary?${queryParams}`,
+      { signal },
+    );
   }
 
   async uploadCompanyLogo(logo_url: string) {

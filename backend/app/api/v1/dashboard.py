@@ -75,7 +75,7 @@ async def get_dashboard_properties(
 async def get_dashboard_summary(
     property_id: str,
     month: int | None = Query(default=None, ge=1, le=12),
-    year: int | None = Query(default=None, ge=1, le=9999),
+    year: int | None = Query(default=None, ge=1, le=9998),
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
 
